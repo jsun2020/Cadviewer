@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
+use crate::plot::extent::ExtentIndex;
 use crate::dxf::entities::{BlockRecord, RawEntity, read_blocks, read_section};
 use crate::dxf::lexer::lex;
 use crate::dxf::tables::{
@@ -18,9 +20,17 @@ pub struct Document {
     /// Model-space and paper-space entities from the ENTITIES section only.
     /// Block bodies live in `blocks` and are reached through INSERT.
     pub entities: Vec<RawEntity>,
+    /// Bounding boxes of blocks and root entities, built on first use and
+    /// shared by every page that is plotted from this document.
+    extents: OnceLock<ExtentIndex>,
 }
 
 impl Document {
+    /// The document's extent index, built once on first call.
+    pub fn extents(&self) -> &ExtentIndex {
+        self.extents.get_or_init(|| ExtentIndex::build(self))
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Document, String> {
         let pairs = lex(bytes)?;
         let header = read_header(&pairs);
@@ -32,6 +42,7 @@ impl Document {
             blocks: read_blocks(&pairs, cp),
             entities: read_section(&pairs, "ENTITIES"),
             header,
+            extents: OnceLock::new(),
         })
     }
 

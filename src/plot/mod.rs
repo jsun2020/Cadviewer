@@ -1,8 +1,12 @@
 use crate::geom::PathGeom;
 
 pub mod build;
+pub mod extent;
 pub mod flatten;
+pub mod hatch;
+pub mod spline;
 pub mod style;
+pub mod wide;
 
 /// PDF lineweight 0 means "thinnest line the device can draw". AutoCAD uses
 /// it for every hairline entity, and it is the most common width in real
@@ -65,7 +69,10 @@ pub struct GlyphRun {
 #[derive(Clone, Debug)]
 pub enum PlotItem {
     Path { geom: PathGeom, style: StrokeStyle },
-    Fill { geom: PathGeom, color: Rgb },
+    /// A filled area. `even_odd` is set for HATCH fills, whose islands must
+    /// stay open; everything else (SOLID, wide polylines, whose pieces are
+    /// wound alike) uses the non-zero rule.
+    Fill { geom: PathGeom, color: Rgb, even_odd: bool },
     Glyphs(GlyphRun),
 }
 

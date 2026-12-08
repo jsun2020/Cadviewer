@@ -256,7 +256,7 @@ fn build_content(scene: &PlotScene, fonts: &BTreeMap<FaceKey, FontEntry>) -> Str
                 emit_path(&mut out, geom);
                 let _ = writeln!(out, "S");
             }
-            PlotItem::Fill { geom, color } => {
+            PlotItem::Fill { geom, color, even_odd } => {
                 if current_fill != Some(*color) {
                     let _ = writeln!(
                         out,
@@ -268,7 +268,9 @@ fn build_content(scene: &PlotScene, fonts: &BTreeMap<FaceKey, FontEntry>) -> Str
                     current_fill = Some(*color);
                 }
                 emit_path(&mut out, geom);
-                let _ = writeln!(out, "f");
+                // `f*` is the even-odd rule, which keeps a hatch's islands
+                // open; `f` is non-zero winding.
+                let _ = writeln!(out, "{}", if *even_odd { "f*" } else { "f" });
             }
             PlotItem::Glyphs(run) => {
                 // Shown as text when every face it needs was embedded;

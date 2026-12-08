@@ -2,16 +2,72 @@ use std::f64::consts::TAU;
 
 use crate::dxf::entities::RawEntity;
 use crate::geom::{Affine, PathGeom, Point, SubPath};
+use crate::plot::spline::{self, SplineData};
+use crate::plot::wide::{self, WideVertex};
 
-/// Points used to approximate a full circle. Chosen so that the chord
-/// error stays under about 0.1% of the radius, which is below plotter
-/// resolution at any realistic sheet scale.
+/// Points used to approximate a full circle when only bounds are wanted
+/// (sheet detection, extents). The error is about 0.1% of the radius.
 const CIRCLE_SEGMENTS: usize = 72;
+
+/// Largest distance, on paper, between a true curve and its chord
+/// approximation. 4 microns is far below one device pixel at any zoom the
+/// viewer offers short of the extreme, and the fixed 72 segments it replaces
+/// were visibly faceted on any circle larger than a few millimetres.
+const CHORD_TOLERANCE_MM: f64 = 0.004;
+
+/// Upper bound on the segments one full turn may use, so an absurd radius in
+/// a damaged file cannot allocate without limit.
+const MAX_SEGMENTS_PER_TURN: f64 = 2048.0;
+
+/// How finely curves are cut into segments.
+#[derive(Clone, Copy, Debug)]
+pub enum Detail {
+    /// 72 segments per turn, whatever the size. Right when only the extent
+    /// of the geometry matters.
+    Coarse,
+    /// Fine enough for the page: `paper_per_unit` converts the entity's own
+    /// units to paper millimetres, so a big circle gets more segments and a
+    /// tiny one fewer.
+    Paper { paper_per_unit: f64 },
+}
+
+impl Detail {
+    /// Segments needed for an arc of `sweep` radians and the given radius in
+    /// the entity's own units.
+    pub fn segments(self, radius: f64, sweep: f64) -> usize {
+        let sweep = sweep.abs();
+        match self {
+            Detail::Coarse => ((sweep / TAU) * CIRCLE_SEGMENTS as f64).ceil().max(2.0) as usize,
+            Detail::Paper { paper_per_unit } => {
+                let r = radius.abs() * paper_per_unit.abs();
+                if !r.is_finite() || r <= 0.0 {
+                    return 2;
+                }
+                // Chord error of a segment spanning angle `a` is
+                // r * (1 - cos(a / 2)), so the widest allowed step is
+                // 2 * acos(1 - tol / r).
+                let step = if r <= CHORD_TOLERANCE_MM {
+                    std::f64::consts::PI
+                } else {
+                    2.0 * (1.0 - CHORD_TOLERANCE_MM / r).acos()
+                };
+                let by_error = (sweep / step).ceil();
+                // Never fewer than 16 per full turn, so tiny circles still
+                // read as round rather than as hexagons.
+                let floor = ((sweep / TAU) * 16.0).ceil();
+                by_error
+                    .max(floor)
+                    .min((sweep / TAU * MAX_SEGMENTS_PER_TURN).ceil().max(2.0))
+                    .max(2.0) as usize
+            }
+        }
+    }
+}
 
 pub struct FlatGeom {
     pub geom: PathGeom,
-    /// True for area entities (SOLID, TRACE, 3DFACE) that AutoCAD fills
-    /// rather than strokes.
+    /// True for area entities (SOLID, TRACE, wide polylines) that AutoCAD
+    /// fills rather than strokes. 3DFACE is outlined, not filled.
     pub filled: bool,
 }
 
@@ -79,6 +135,11 @@ pub fn arc_points(
 /// `b`. Verified by hand against a quarter-circle (bulge = tan(22.5 deg))
 /// and the semicircle test below before coding this.
 pub fn bulge_arc(a: Point, b: Point, bulge: f64) -> Vec<Point> {
+    bulge_arc_detail(a, b, bulge, Detail::Coarse)
+}
+
+/// [`bulge_arc`] with the segment count chosen by `detail`.
+pub fn bulge_arc_detail(a: Point, b: Point, bulge: f64, detail: Detail) -> Vec<Point> {
     if !bulge.is_finite() || bulge.abs() < 1e-12 {
         return vec![a, b];
     }
@@ -99,7 +160,7 @@ pub fn bulge_arc(a: Point, b: Point, bulge: f64) -> Vec<Point> {
     let start = (a.y - center.y).atan2(a.x - center.x);
     let sweep = -theta;
     let radius_mag = radius.abs();
-    let steps = ((theta.abs() / TAU) * CIRCLE_SEGMENTS as f64).ceil().max(2.0) as usize;
+    let steps = detail.segments(radius_mag, theta);
     (0..=steps)
         .map(|i| {
             let ang = start + sweep * (i as f64) / (steps as f64);
@@ -125,6 +186,62 @@ fn transformed(points: Vec<Point>, t: Affine, closed: bool) -> FlatGeom {
 /// Returns `None` for entity kinds this stage does not draw, so the caller
 /// can count and report them rather than silently dropping them.
 pub fn flatten(entity: &RawEntity, t: Affine) -> Option<FlatGeom> {
+    flatten_detail(entity, t, Detail::Paper { paper_per_unit: t.max_scale() })
+}
+
+/// [`flatten`] at the coarse 72-segments-per-turn detail, for callers that
+/// only want the geometry's extent. Skips the work of fine tessellation and
+/// of building wide-polyline bands.
+pub fn flatten_coarse(entity: &RawEntity, t: Affine) -> Option<FlatGeom> {
+    flatten_detail(entity, t, Detail::Coarse)
+}
+
+/// The affine map from an entity's OCS (object coordinate system) to world
+/// coordinates, projected to 2D, or `None` when the extrusion direction is
+/// the default (0, 0, 1) and OCS equals WCS.
+///
+/// Group codes 210/220/230 carry the extrusion vector. A mirrored block
+/// (extrusion z = -1) is how CAD files flip symbols and arcs, and ignoring it
+/// draws every such entity reflected about the Y axis. This is the DXF
+/// reference's "arbitrary axis algorithm".
+pub fn ocs(entity: &RawEntity) -> Option<Affine> {
+    let nx = entity.f64(210, 0.0);
+    let ny = entity.f64(220, 0.0);
+    let nz = entity.f64(230, 1.0);
+    ocs_from_normal(nx, ny, nz)
+}
+
+pub fn ocs_from_normal(nx: f64, ny: f64, nz: f64) -> Option<Affine> {
+    let len = (nx * nx + ny * ny + nz * nz).sqrt();
+    if !len.is_finite() || len < 1e-12 {
+        return None;
+    }
+    let (nx, ny, nz) = (nx / len, ny / len, nz / len);
+    if nx.abs() < 1e-12 && ny.abs() < 1e-12 && nz > 0.0 {
+        return None;
+    }
+    // World Y x N for a normal close to the Z axis, else World Z x N.
+    let (ax, ay, az) = if nx.abs() < 1.0 / 64.0 && ny.abs() < 1.0 / 64.0 {
+        (nz, 0.0, -nx)
+    } else {
+        (-ny, nx, 0.0)
+    };
+    let alen = (ax * ax + ay * ay + az * az).sqrt();
+    let (ax, ay, az) = (ax / alen, ay / alen, az / alen);
+    // Ay = N x Ax.
+    let (bx, by) = (ny * az - nz * ay, nz * ax - nx * az);
+    Some(Affine { a: ax, b: ay, c: bx, d: by, e: 0.0, f: 0.0 })
+}
+
+/// Placement through an entity's OCS, when it has a non-default one.
+fn through_ocs(entity: &RawEntity, t: Affine) -> Affine {
+    match ocs(entity) {
+        Some(o) => o.then(t),
+        None => t,
+    }
+}
+
+pub fn flatten_detail(entity: &RawEntity, t: Affine, detail: Detail) -> Option<FlatGeom> {
     match entity.kind.as_str() {
         "LINE" => {
             let a = Point::new(entity.f64(10, 0.0), entity.f64(20, 0.0));
@@ -132,18 +249,20 @@ pub fn flatten(entity: &RawEntity, t: Affine) -> Option<FlatGeom> {
             Some(transformed(vec![a, b], t, false))
         }
         "CIRCLE" => {
+            let t = through_ocs(entity, t);
             let c = Point::new(entity.f64(10, 0.0), entity.f64(20, 0.0));
             let r = entity.f64(40, 0.0);
             if r <= 0.0 {
                 return None;
             }
-            let pts = arc_points(c, r, 0.0, 360.0, CIRCLE_SEGMENTS);
+            let pts = arc_points(c, r, 0.0, 360.0, detail.segments(r, TAU));
             if pts.len() < 2 {
                 return None;
             }
             Some(transformed(pts, t, true))
         }
         "ARC" => {
+            let t = through_ocs(entity, t);
             let c = Point::new(entity.f64(10, 0.0), entity.f64(20, 0.0));
             let r = entity.f64(40, 0.0);
             if r <= 0.0 {
@@ -151,14 +270,19 @@ pub fn flatten(entity: &RawEntity, t: Affine) -> Option<FlatGeom> {
             }
             let start = entity.f64(50, 0.0);
             let end = entity.f64(51, 360.0);
-            let pts = arc_points(c, r, start, end, CIRCLE_SEGMENTS);
+            let sweep = normalised_sweep(start.to_radians(), end.to_radians());
+            let pts = if start.is_finite() && end.is_finite() {
+                arc_points(c, r, start, end, detail.segments(r, sweep))
+            } else {
+                Vec::new()
+            };
             if pts.len() < 2 {
                 return None;
             }
             Some(transformed(pts, t, false))
         }
         "ELLIPSE" => {
-            let (pts, closed) = ellipse_points(entity)?;
+            let (pts, closed) = ellipse_points(entity, detail)?;
             Some(transformed(pts, t, closed))
         }
         "LEADER" => {
@@ -172,8 +296,36 @@ pub fn flatten(entity: &RawEntity, t: Affine) -> Option<FlatGeom> {
             Some(transformed(pts, t, false))
         }
         "LWPOLYLINE" | "POLYLINE" => {
+            let t = through_ocs(entity, t);
             let closed = entity.int(70, 0) & 1 != 0;
-            let pts = polyline_points(entity);
+            let vertices = polyline_vertices(entity);
+            if vertices.len() < 2 {
+                return None;
+            }
+            // A polyline with a width is a filled band on paper, not a line
+            // of a given lineweight: walls, bus bars and borders drawn this
+            // way would otherwise lose all their thickness. Bounds-only
+            // callers skip the band; the centre line has the same extent
+            // to within half a width.
+            if let Detail::Paper { paper_per_unit } = detail
+                && wide::is_visibly_wide(&vertices, paper_per_unit)
+                && let Some(geom) = wide::band(&vertices, closed, detail)
+            {
+                return Some(FlatGeom {
+                    geom: PathGeom {
+                        subpaths: geom
+                            .subpaths
+                            .into_iter()
+                            .map(|sp| SubPath {
+                                points: sp.points.into_iter().map(|p| t.apply(p)).collect(),
+                                closed: true,
+                            })
+                            .collect(),
+                    },
+                    filled: true,
+                });
+            }
+            let pts = polyline_points(&vertices, closed, detail);
             if pts.len() < 2 {
                 return None;
             }
@@ -184,6 +336,9 @@ pub fn flatten(entity: &RawEntity, t: Affine) -> Option<FlatGeom> {
             Some(transformed(vec![p, p], t, false))
         }
         "SOLID" | "TRACE" | "3DFACE" => {
+            // 3DFACE vertices are world coordinates; SOLID and TRACE are
+            // in the entity's OCS.
+            let t = if entity.kind == "3DFACE" { t } else { through_ocs(entity, t) };
             // Vertex order in these entities is 1,2,4,3 -- not 1,2,3,4.
             let pts = vec![
                 Point::new(entity.f64(10, 0.0), entity.f64(20, 0.0)),
@@ -196,12 +351,24 @@ pub fn flatten(entity: &RawEntity, t: Affine) -> Option<FlatGeom> {
             Some(f)
         }
         "SPLINE" => {
-            // Approximated by its control polygon; a proper NURBS
-            // evaluation is deliberately deferred (see task scope notes).
-            let pts = entity.points(10, 20);
-            if pts.len() < 2 {
-                return None;
-            }
+            let data = SplineData {
+                degree: entity.int(71, 3).max(1) as usize,
+                knots: entity.all_f64(40),
+                control: entity.points(10, 20),
+                weights: entity.all_f64(41),
+                fit: entity.points(11, 21),
+            };
+            let paper_per_unit = match detail {
+                Detail::Paper { paper_per_unit } => paper_per_unit,
+                Detail::Coarse => 0.0,
+            };
+            let pts = if matches!(detail, Detail::Coarse) {
+                // Extents only: the control hull bounds the curve.
+                let hull = if data.control.len() >= 2 { data.control.clone() } else { data.fit.clone() };
+                (hull.len() >= 2).then_some(hull)?
+            } else {
+                spline::sample(&data, paper_per_unit)?
+            };
             let closed = entity.int(70, 0) & 1 != 0;
             Some(transformed(pts, t, closed))
         }
@@ -214,7 +381,7 @@ pub fn flatten(entity: &RawEntity, t: Affine) -> Option<FlatGeom> {
 /// `None` for a degenerate ellipse (no major axis) or non-finite input,
 /// matching CIRCLE and ARC, which reject a non-positive radius rather than
 /// emitting collapsed geometry.
-fn ellipse_points(entity: &RawEntity) -> Option<(Vec<Point>, bool)> {
+fn ellipse_points(entity: &RawEntity, detail: Detail) -> Option<(Vec<Point>, bool)> {
     let c = Point::new(entity.f64(10, 0.0), entity.f64(20, 0.0));
     let major = Point::new(entity.f64(11, 0.0), entity.f64(21, 0.0));
     let ratio = entity.f64(40, 1.0);
@@ -234,9 +401,20 @@ fn ellipse_points(entity: &RawEntity) -> Option<(Vec<Point>, bool)> {
     let rot = major.y.atan2(major.x);
     let sweep = normalised_sweep(start, end);
     let closed = (sweep - TAU).abs() <= SWEEP_EPSILON;
-    let pts = (0..=CIRCLE_SEGMENTS)
+    // Equal steps in the ellipse's parameter are unequal arcs: the tightest
+    // bend, at the ends of the major axis, has radius b^2 / a. Sizing from
+    // the major radius alone under-samples a slender ellipse exactly where
+    // it curves hardest, so scale up by the square root of the aspect.
+    let steps = match detail {
+        Detail::Coarse => CIRCLE_SEGMENTS,
+        Detail::Paper { .. } => {
+            let aspect = (a / b.abs().max(a * 0.01)).sqrt();
+            ((detail.segments(a, sweep) as f64 * aspect).ceil() as usize).clamp(24, 4096)
+        }
+    };
+    let pts = (0..=steps)
         .map(|i| {
-            let param = start + sweep * (i as f64) / (CIRCLE_SEGMENTS as f64);
+            let param = start + sweep * (i as f64) / (steps as f64);
             let (x, y) = (a * param.cos(), b * param.sin());
             Point::new(
                 c.x + x * rot.cos() - y * rot.sin(),
@@ -247,51 +425,93 @@ fn ellipse_points(entity: &RawEntity) -> Option<(Vec<Point>, bool)> {
     Some((pts, closed))
 }
 
-/// Read polyline vertices and their bulges in one ordered pass.
+/// Read polyline vertices, bulges and widths in one ordered pass.
 ///
 /// Two independent `all_f64` filters cannot be used here: DXF writers emit
 /// group 42 only for the vertices that actually carry a bulge, so indexing
 /// a filtered bulge list by segment number puts the arc on the wrong
 /// segment. Walking the codes in file order pairs each 42 with the vertex
-/// it follows, which is what the format actually means.
-fn polyline_vertices(entity: &RawEntity) -> (Vec<Point>, Vec<f64>) {
-    let mut points: Vec<Point> = Vec::new();
-    let mut bulges: Vec<f64> = Vec::new();
+/// it follows, which is what the format actually means. Widths (40 start,
+/// 41 end) follow the same rule; before the first vertex they are the
+/// heavy POLYLINE's default widths, and 43 is an LWPOLYLINE's constant
+/// width, which overrides the per-vertex ones.
+fn polyline_vertices(entity: &RawEntity) -> Vec<WideVertex> {
+    let mut vertices: Vec<WideVertex> = Vec::new();
+    let (mut default_start, mut default_end) = (0.0_f64, 0.0_f64);
+    let mut constant = 0.0_f64;
+    // Per-vertex widths actually written, so a heavy POLYLINE's default can
+    // fill the vertices that wrote none.
+    let mut written: Vec<(bool, bool)> = Vec::new();
     for (code, value) in &entity.codes {
+        let v = value.as_f64().unwrap_or(0.0);
         match code {
             10 => {
-                points.push(Point::new(value.as_f64().unwrap_or(0.0), 0.0));
-                bulges.push(0.0);
+                vertices.push(WideVertex { p: Point::new(v, 0.0), bulge: 0.0, w0: 0.0, w1: 0.0 });
+                written.push((false, false));
             }
             20 => {
-                if let Some(p) = points.last_mut() {
-                    p.y = value.as_f64().unwrap_or(0.0);
+                if let Some(vertex) = vertices.last_mut() {
+                    vertex.p.y = v;
                 }
             }
             42 => {
-                if let Some(b) = bulges.last_mut() {
-                    *b = value.as_f64().unwrap_or(0.0);
+                if let Some(vertex) = vertices.last_mut() {
+                    vertex.bulge = v;
                 }
             }
+            40 => match (vertices.last_mut(), written.last_mut()) {
+                (Some(vertex), Some(flag)) => {
+                    vertex.w0 = v;
+                    flag.0 = true;
+                }
+                _ => default_start = v,
+            },
+            41 => match (vertices.last_mut(), written.last_mut()) {
+                (Some(vertex), Some(flag)) => {
+                    vertex.w1 = v;
+                    flag.1 = true;
+                }
+                _ => default_end = v,
+            },
+            43 => constant = v,
             _ => {}
         }
     }
-    (points, bulges)
+    let heavy = entity.kind == "POLYLINE";
+    for (vertex, (has_start, has_end)) in vertices.iter_mut().zip(written) {
+        if constant > 0.0 {
+            vertex.w0 = constant;
+            vertex.w1 = constant;
+        } else if heavy {
+            // A written zero is "use the default" in the heavy form.
+            if !has_start || vertex.w0 == 0.0 {
+                vertex.w0 = default_start;
+            }
+            if !has_end || vertex.w1 == 0.0 {
+                vertex.w1 = default_end;
+            }
+        }
+    }
+    vertices
 }
 
-fn polyline_points(entity: &RawEntity) -> Vec<Point> {
-    let (verts, bulges) = polyline_vertices(entity);
+/// The widest vertex width of a polyline, in drawing units (0 for a thin one).
+pub fn polyline_max_width(entity: &RawEntity) -> f64 {
+    polyline_vertices(entity)
+        .iter()
+        .fold(0.0_f64, |m, v| m.max(v.w0.abs()).max(v.w1.abs()))
+}
+
+fn polyline_points(verts: &[WideVertex], closed: bool, detail: Detail) -> Vec<Point> {
     if verts.len() < 2 {
-        return verts;
+        return verts.iter().map(|v| v.p).collect();
     }
-    let closed = entity.int(70, 0) & 1 != 0;
     let mut out = Vec::with_capacity(verts.len());
     let last = if closed { verts.len() } else { verts.len() - 1 };
     for i in 0..last {
-        let a = verts[i];
-        let b = verts[(i + 1) % verts.len()];
-        let bulge = bulges.get(i).copied().unwrap_or(0.0);
-        let seg = bulge_arc(a, b, bulge);
+        let a = verts[i].p;
+        let b = verts[(i + 1) % verts.len()].p;
+        let seg = bulge_arc_detail(a, b, verts[i].bulge, detail);
         if out.is_empty() {
             out.extend(seg);
         } else {
@@ -300,7 +520,6 @@ fn polyline_points(entity: &RawEntity) -> Vec<Point> {
     }
     out
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

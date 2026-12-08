@@ -38,7 +38,7 @@ DXF 字节
 
 当前支持的主要实体包括 LINE、CIRCLE、ARC、ELLIPSE、LWPOLYLINE（含 bulge）、
 POLYLINE（含 VERTEX 序列）、SPLINE、POINT、SOLID、TRACE、3DFACE、LEADER、
-INSERT / MINSERT、块递归、DIMENSION 几何块，以及文字 TEXT / MTEXT / ATTRIB。
+INSERT / MINSERT、块递归、DIMENSION 几何块、HATCH（实心与图案填充），以及文字 TEXT / MTEXT / ATTRIB。
 
 文字直接解析机器上已安装的 SHX 笔画字库（含 CJK 大字体）与 TrueType 字库，
 **程序自身不附带任何字库**——SHX 属 Autodesk 及第三方授权资产，一律在运行时
@@ -51,15 +51,22 @@ TrueType 绘制的文字在导出的 PDF 里是**真正的文字**：只把用�
 
 **尚未实现**（见 `prd.md` 与实现计划中的后续阶段）：
 
-- HATCH 填充、MLINE、外部参照 XREF、三维实体、代理对象
+- MLINE、WIPEOUT、外部参照 XREF、三维实体、代理对象
 - CTB/STB 打印样式表读取、PDF 图层（OCG）
 
 未绘制的实体类型会在警告区按类型与数量列出，不会被静默丢弃。
 
 ## 已知限制
 
-- 大图纸导出较慢：26 页的样例图纸约需 9 分钟。原因是块展开尚未按页做包围盒剔除，
-  性能优化属后续阶段。
+- 曲线与线宽的保真度参考了开源项目 [cadcraft](https://github.com/storytold/cadcraft) 的做法：
+  圆/圆弧/椭圆按弦高容差（0.004 mm 纸面）细分而非固定段数；SPLINE 按 NURBS 真实求值；
+  LWPOLYLINE/POLYLINE 的宽度（含渐变宽与折角斜接）按实际宽度填充；OCS（拉伸方向）会被应用；
+  HATCH 的图案线按边界裁剪，过密的图案自动降级为实心。
+- 打开速度：每个块/实体的包围盒只算一次，不在当前图纸范围内的块实例与实体在展开前就被剔除；
+  屏幕视图把场景预先转成可直接绘制的路径、合并同样式线段，并按窗口剔除、多线程分条光栅化。
+  合成基准图（24 张图纸、约 1.78M 次实体展开/页）上：单页构建约 640 ms -> 约 41 ms，
+  适合窗口的一帧约 1010 ms -> 约 55 ms，放大 20 倍的一帧约 600 ms -> 约 10 ms。
+  可用 `cargo run --release --example bench -- 图纸.dxf` 复测，用 `--example snap` 导出 PNG 目检。
 - 图幅由图框尺寸按 A 系列 fit 推导，可能与 AutoCAD 当时选用的纸张不同（几何等价）。
 - 发布流程（CI）不覆盖 GUI：自动化只跑 `Cadconvert.exe` 命令行转换与打包校验，
   从未启动过 `Cadviewer.exe`，界面部分仍需人工验证。

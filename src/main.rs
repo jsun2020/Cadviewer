@@ -4,7 +4,8 @@ use cadviewer::converter;
 use cadviewer::doc::Document;
 use cadviewer::plot::build::{BuildReport, PlotRequest, build_with_text, model_extents};
 use cadviewer::plot::style::ColorMode;
-use cadviewer::plot::{PaperSize, PlotScene};
+use cadviewer::plot::PaperSize;
+use cadviewer::render::skia::PreparedScene;
 use cadviewer::render::skia;
 use cadviewer::sheets::Sheet;
 use cadviewer::text::TextEngine;
@@ -142,7 +143,7 @@ struct LoadedDocument {
     /// instead of re-running dwg2dxf.
     doc: Arc<Document>,
     sheets: Vec<Sheet>,
-    scene: Arc<PlotScene>,
+    scene: Arc<PreparedScene>,
     item_count: usize,
     /// The document's fonts, resolved and loaded once. Shared with the
     /// background rebuild thread rather than rebuilt per sheet, or every
@@ -161,7 +162,7 @@ struct BuiltScene {
     /// Which loaded document this scene belongs to. A rebuild in flight when
     /// a new file finishes loading must not overwrite the new document.
     generation: u64,
-    scene: Arc<PlotScene>,
+    scene: Arc<PreparedScene>,
     item_count: usize,
     skipped: String,
     /// Re-read after the build: a sheet can be the first to use a style, so
@@ -186,6 +187,8 @@ struct CadviewerApp {
     document: Option<LoadedDocument>,
     generation: u64,
     texture: Option<egui::TextureHandle>,
+    /// Pixel size of the texture when it maps 1:1 onto the screen.
+    texture_native: Option<[u32; 2]>,
     /// Sheet point under the middle of the viewport, in millimetres measured
     /// from the top-left corner of the paper (y grows downwards, matching
     /// screen space so the pan maths below is a plain subtraction).
@@ -222,6 +225,7 @@ impl CadviewerApp {
             document: None,
             generation: 0,
             texture: None,
+            texture_native: None,
             center: egui::Pos2::ZERO,
             zoom: 1.0,
             fit_zoom: 1.0,
@@ -308,7 +312,7 @@ impl CadviewerApp {
                 item_count: report.items,
                 skipped: skipped_summary(&report),
                 font_warnings,
-                scene: Arc::new(scene),
+                scene: Arc::new(PreparedScene::new(&scene)),
             }));
             context.request_repaint();
         });
@@ -480,12 +484,23 @@ impl CadviewerApp {
         if self.view_size.x <= 1.0 || self.view_size.y <= 1.0 {
             return;
         }
-        let paper = document.scene.paper;
+        let paper = document.scene.paper();
         let width = (paper.width_mm as f32).max(1.0);
         let height = (paper.height_mm as f32).max(1.0);
         self.fit_zoom = (self.view_size.x / width).min(self.view_size.y / height) * 0.94;
         self.zoom = self.fit_zoom.max(0.000_001);
         self.center = egui::pos2(width * 0.5, height * 0.5);
+        // A whole-model view stretched by stray far-away entities opens on
+        // the drawing's bulk instead of a speck. The page (and so the zoom
+        // limits and the PDF) is unchanged; scroll out to see everything.
+        if document.sheets.is_empty()
+            && let Some([x0, y0, x1, y1]) = document.scene.focus()
+        {
+            let (fw, fh) = ((x1 - x0).max(1.0), (y1 - y0).max(1.0));
+            self.zoom = ((self.view_size.x / fw).min(self.view_size.y / fh) * 0.94).max(0.000_001);
+            // Scene y runs up, view y runs down.
+            self.center = egui::pos2((x0 + x1) * 0.5, height - (y0 + y1) * 0.5);
+        }
         self.render_dirty = true;
         self.fit_requested = false;
     }
@@ -524,7 +539,7 @@ impl CadviewerApp {
         let origin_x = self.center.x * pixels_per_mm - width as f32 * 0.5;
         let origin_y = self.center.y * pixels_per_mm - height as f32 * 0.5;
 
-        let Some(pixmap) = skia::render_window(
+        let Some(pixmap) = skia::render_window_prepared(
             &document.scene,
             pixels_per_mm,
             origin_x,
@@ -542,8 +557,20 @@ impl CadviewerApp {
             [width as usize, height as usize],
             pixmap.data(),
         );
-        self.texture =
-            Some(context.load_texture("cad-viewport", image, egui::TextureOptions::LINEAR));
+        // At 1:1 with the screen, NEAREST keeps every antialiased pixel the
+        // rasteriser produced; LINEAR would blur thin lines a second time.
+        // Only a capped (down-sized) render needs LINEAR to scale back up.
+        let native = cap_factor >= 1.0;
+        let options = if native {
+            egui::TextureOptions::NEAREST
+        } else {
+            egui::TextureOptions::LINEAR
+        };
+        match &mut self.texture {
+            Some(texture) => texture.set(image, options),
+            None => self.texture = Some(context.load_texture("cad-viewport", image, options)),
+        }
+        self.texture_native = native.then_some([width, height]);
         self.render_dirty = false;
         self.last_render = Instant::now();
     }
@@ -760,9 +787,22 @@ impl eframe::App for CadviewerApp {
                 }
 
                 if let Some(texture) = &self.texture {
+                    // Snap to whole device pixels so the 1:1 texture is not
+                    // resampled by a fractional offset.
+                    let ppp = context.pixels_per_point();
+                    let target = match self.texture_native {
+                        Some([w, h]) => egui::Rect::from_min_size(
+                            egui::pos2(
+                                (canvas.min.x * ppp).round() / ppp,
+                                (canvas.min.y * ppp).round() / ppp,
+                            ),
+                            egui::vec2(w as f32 / ppp, h as f32 / ppp),
+                        ),
+                        None => canvas,
+                    };
                     ui.painter().image(
                         texture.id(),
-                        canvas,
+                        target,
                         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                         egui::Color32::WHITE,
                     );
@@ -800,7 +840,7 @@ fn load_document(path: &Path, mode: ColorMode) -> Result<LoadedDocument, String>
         source: path.to_owned(),
         doc: Arc::new(doc),
         sheets,
-        scene: Arc::new(scene),
+        scene: Arc::new(PreparedScene::new(&scene)),
         item_count: report.items,
         load_warnings: loaded.warnings,
         font_warnings: text.warnings().join("\n"),
