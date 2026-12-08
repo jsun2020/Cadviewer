@@ -144,6 +144,14 @@ fn append_vertex(polyline: &mut RawEntity, vertex: &RawEntity) {
     polyline.codes.push((10, Value::F64(vertex.f64(10, 0.0))));
     polyline.codes.push((20, Value::F64(vertex.f64(20, 0.0))));
     polyline.codes.push((42, Value::F64(vertex.f64(42, 0.0))));
+    // Per-vertex start/end widths follow the vertex they belong to; the
+    // POLYLINE's own 40/41 stay in front as the defaults for vertices that
+    // wrote none.
+    for code in [40, 41] {
+        if vertex.codes.iter().any(|(c, _)| *c == code) {
+            polyline.codes.push((code, Value::F64(vertex.f64(code, 0.0))));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -165,6 +173,17 @@ mod tests {
         assert_eq!(poly.kind, "POLYLINE");
         assert_eq!(poly.points(10, 20), vec![Point::new(10.0, 20.0), Point::new(30.0, 40.0)]);
         assert_eq!(poly.all_f64(42), vec![0.0, 0.5], "every vertex needs a bulge slot");
+    }
+
+    /// A vertex's own start/end widths must follow it onto the POLYLINE, or a
+    /// tapered heavy polyline plots as a hairline.
+    #[test]
+    fn heavy_polyline_vertex_widths_are_folded_in() {
+        let src = b"  0\nSECTION\n  2\nENTITIES\n  0\nPOLYLINE\n  8\nL\n 66\n1\n 40\n2.0\n 41\n2.0\n 10\n0.0\n 20\n0.0\n  0\nVERTEX\n  8\nL\n 10\n10.0\n 20\n20.0\n 40\n1.0\n 41\n3.0\n  0\nVERTEX\n  8\nL\n 10\n30.0\n 20\n40.0\n  0\nSEQEND\n  8\nL\n  0\nENDSEC\n  0\nEOF\n";
+        let entities = read_section(&lex(src).unwrap(), "ENTITIES");
+        let poly = &entities[0];
+        assert_eq!(poly.all_f64(40), vec![2.0, 1.0], "default first, then the vertex's own");
+        assert_eq!(poly.all_f64(41), vec![2.0, 3.0]);
     }
 
     /// A SEQEND that closes an ATTRIB sequence must not be mistaken for the

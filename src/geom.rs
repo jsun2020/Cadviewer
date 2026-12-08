@@ -63,6 +63,42 @@ impl Affine {
         let sy = (self.c * self.c + self.d * self.d).sqrt();
         ((sx * sy).abs()).sqrt()
     }
+
+    /// The larger of the two axis scales. A circle stretched by a
+    /// non-uniform INSERT becomes an ellipse whose tightest curvature is set
+    /// by the *larger* stretch, so tessellation density follows this.
+    pub fn max_scale(self) -> f64 {
+        let sx = (self.a * self.a + self.b * self.b).sqrt();
+        let sy = (self.c * self.c + self.d * self.d).sqrt();
+        sx.max(sy)
+    }
+
+    pub fn is_identity(self) -> bool {
+        self.a == 1.0
+            && self.b == 0.0
+            && self.c == 0.0
+            && self.d == 1.0
+            && self.e == 0.0
+            && self.f == 0.0
+    }
+
+    /// Axis-aligned box of `b` after this transform (all four corners, so a
+    /// rotation or mirror is handled).
+    pub fn apply_bounds(self, b: Bounds) -> Bounds {
+        let mut out = Bounds::empty();
+        if !b.valid() {
+            return out;
+        }
+        for corner in [
+            Point::new(b.min_x, b.min_y),
+            Point::new(b.max_x, b.min_y),
+            Point::new(b.max_x, b.max_y),
+            Point::new(b.min_x, b.max_y),
+        ] {
+            out.add(self.apply(corner));
+        }
+        out
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -100,6 +136,37 @@ impl Bounds {
 
     pub fn height(self) -> f64 {
         (self.max_y - self.min_y).max(0.0)
+    }
+
+    /// Grow the box by `margin` on every side. An empty box stays empty.
+    pub fn expanded(self, margin: f64) -> Bounds {
+        if !self.valid() {
+            return self;
+        }
+        Bounds {
+            min_x: self.min_x - margin,
+            min_y: self.min_y - margin,
+            max_x: self.max_x + margin,
+            max_y: self.max_y + margin,
+        }
+    }
+
+    /// True when the two boxes share any area or edge. An empty box
+    /// intersects nothing.
+    pub fn intersects(self, other: Bounds) -> bool {
+        self.valid()
+            && other.valid()
+            && self.min_x <= other.max_x
+            && self.max_x >= other.min_x
+            && self.min_y <= other.max_y
+            && self.max_y >= other.min_y
+    }
+
+    pub fn merge(&mut self, other: Bounds) {
+        if other.valid() {
+            self.add(Point::new(other.min_x, other.min_y));
+            self.add(Point::new(other.max_x, other.max_y));
+        }
     }
 
     /// True when `other` lies entirely inside `self`.

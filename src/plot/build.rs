@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use crate::doc::Document;
 use crate::dxf::entities::RawEntity;
 use crate::geom::{Affine, Bounds, PathGeom, Point, SubPath};
+use crate::plot::extent::{array_dims, insert_cell};
 use crate::plot::flatten::flatten;
+use crate::plot::hatch;
 use crate::plot::style::{
     ColorMode, Inherited, resolve_color, resolve_dash_mm, resolve_linetype_name, resolve_raw_width,
     resolve_width_mm,
@@ -48,26 +50,16 @@ pub struct BuildReport {
 }
 
 pub fn model_extents(doc: &Document) -> Bounds {
-    let mut b = Bounds::empty();
-    for ent in &doc.entities {
-        if ent.paper_space() {
-            continue;
-        }
-        if let Some(f) = flatten(ent, Affine::identity()) {
-            let fb = f.geom.bounds();
-            if fb.valid() {
-                b.add(Point::new(fb.min_x, fb.min_y));
-                b.add(Point::new(fb.max_x, fb.max_y));
-            }
-        }
-    }
+    // Goes through the document's extent index, so geometry reached through
+    // INSERTs counts: a drawing made entirely of blocks used to report an
+    // empty extent here and fall back to the header's (often stale) box.
+    let mut b = doc.extents().model_tight(doc);
     if !b.valid() {
         b.add(doc.header.extmin);
         b.add(doc.header.extmax);
     }
     b
 }
-
 /// Transform from drawing units to paper millimetres, preserving aspect
 /// ratio and centring the window on the sheet.
 fn plot_transform(req: &PlotRequest) -> (Affine, f64) {
@@ -118,11 +110,24 @@ pub(crate) fn build_within(
     let mut report = BuildReport::default();
     let inherited = Inherited::default();
 
-    for ent in &doc.entities {
+    // The whole sheet, in paper millimetres, and the same rectangle in
+    // drawing units. Entities and blocks that miss it are dropped by their
+    // precomputed bounding boxes before any geometry is generated.
+    let page = paper_rect(req);
+    let visible = visible_in_drawing_units(transform, page);
+    let index = doc.extents();
+
+    for (i, ent) in doc.entities.iter().enumerate() {
         if ent.paper_space() {
             // R-SHEET-1 (layouts) is a separate feature; a paper-space
             // entity drawn into the model scene is a misplaced duplicate.
             *report.skipped.entry("图纸空间实体".to_owned()).or_default() += 1;
+            continue;
+        }
+        // An entity with no box (an unsupported kind, say) is not culled:
+        // it must still reach `emit` so it is counted in the report.
+        let reach = index.root(i).loose;
+        if reach.valid() && !reach.intersects(visible) {
             continue;
         }
         emit(
@@ -134,13 +139,50 @@ pub(crate) fn build_within(
             &inherited,
             0,
             budget,
+            page,
             &mut scene,
             &mut report,
             &mut text,
         );
     }
+    send_fills_to_back(&mut scene);
     report.items = scene.items.len();
     (scene, report)
+}
+
+/// The sheet's own rectangle, with a margin so a line whose centre is just
+/// off the edge still counts.
+fn paper_rect(req: &PlotRequest) -> Bounds {
+    let mut b = Bounds::empty();
+    b.add(Point::new(0.0, 0.0));
+    b.add(Point::new(req.paper.width_mm, req.paper.height_mm));
+    b.expanded(2.0)
+}
+
+/// `page` mapped back through the (scale + translate) plot transform.
+fn visible_in_drawing_units(t: Affine, page: Bounds) -> Bounds {
+    let inverse = |x: f64, y: f64| Point::new((x - t.e) / t.a, (y - t.f) / t.d);
+    let mut b = Bounds::empty();
+    b.add(inverse(page.min_x, page.min_y));
+    b.add(inverse(page.max_x, page.max_y));
+    b
+}
+
+/// Hatch fills go behind everything else.
+///
+/// AutoCAD keeps a separate draw-order table that usually sends hatches to
+/// the back; the DXF carries entities in database order instead, so painting
+/// in file order lets a solid fill that was created late cover the linework
+/// drawn over it in the original.
+fn send_fills_to_back(scene: &mut PlotScene) {
+    let is_back = |item: &PlotItem| matches!(item, PlotItem::Fill { even_odd: true, .. });
+    if !scene.items.iter().any(is_back) {
+        return;
+    }
+    let (mut back, front): (Vec<PlotItem>, Vec<PlotItem>) =
+        std::mem::take(&mut scene.items).into_iter().partition(is_back);
+    back.extend(front);
+    scene.items = back;
 }
 
 /// The area of the sheet that may be inked, in paper millimetres.
@@ -164,6 +206,7 @@ fn emit(
     inherited: &Inherited,
     depth: usize,
     budget: usize,
+    page: Bounds,
     scene: &mut PlotScene,
     report: &mut BuildReport,
     text: &mut Option<&mut crate::text::TextEngine>,
@@ -214,7 +257,15 @@ fn emit(
         } else {
             insert_placements(ent, base, transform)
         };
+        let extent = doc.extents().block(&name);
         for local in placements {
+            // Skip a placement whose whole block lies off the page. A block
+            // with no box is still expanded so its contents are reported.
+            if let Some(ext) = extent {
+                if ext.loose.valid() && !local.apply_bounds(ext.loose).intersects(page) {
+                    continue;
+                }
+            }
             for child_ent in &block.entities {
                 emit(
                     doc,
@@ -225,11 +276,36 @@ fn emit(
                     &child,
                     depth + 1,
                     budget,
+                    page,
                     scene,
                     report,
                     text,
                 );
             }
+        }
+        return;
+    }
+
+    if ent.kind == "HATCH" {
+        let layer = doc.layer(&ent.layer(cp));
+        if !plotted(layer, report) {
+            return;
+        }
+        let Some(geometry) = hatch::plot(ent, transform, page) else {
+            *report.skipped.entry("HATCH".to_owned()).or_default() += 1;
+            return;
+        };
+        let color = resolve_color(ent, layer, inherited.color, req.mode);
+        if let Some(geom) = geometry.fill {
+            scene.items.push(PlotItem::Fill { geom, color, even_odd: true });
+        }
+        if let Some(geom) = geometry.lines {
+            let style = StrokeStyle {
+                color,
+                width_mm: resolve_width_mm(ent, layer, inherited.lineweight, doc.header.celweight),
+                dash_mm: None,
+            };
+            scene.items.push(PlotItem::Path { geom, style });
         }
         return;
     }
@@ -330,7 +406,7 @@ fn emit(
     let color = resolve_color(ent, layer, inherited.color, req.mode);
 
     if flat.filled {
-        scene.items.push(PlotItem::Fill { geom: flat.geom, color });
+        scene.items.push(PlotItem::Fill { geom: flat.geom, color, even_odd: false });
         return;
     }
 
@@ -367,41 +443,21 @@ fn plotted(layer: Option<&crate::dxf::tables::LayerRecord>, report: &mut BuildRe
     }
 }
 
-/// Highest column/row count an INSERT array may claim.
-///
-/// A rectangular array (MINSERT) is written as an ordinary INSERT carrying
-/// a column count in 70 and a row count in 71. Real arrays are small; a
-/// four-digit count is corruption, and multiplying it by the block body is
-/// how a damaged file turns into an out-of-memory abort.
-const MAX_ARRAY_COUNT: i32 = 1_000;
-
 /// One transform per copy an INSERT places.
 ///
 /// Normally that is a single placement. An INSERT with a column or row
 /// count above one is a rectangular array: the same block repeated on a
 /// grid whose spacing (44/45) is measured along the insert's own rotated
-/// axes, which is why the offset is applied before the rotation.
+/// axes, which is why the offset is applied before the rotation. The
+/// chain itself, including the INSERT's own OCS, is
+/// [`crate::plot::extent::insert_cell`], shared with the extent index so the
+/// two cannot disagree about where a block lands.
 fn insert_placements(ent: &RawEntity, base: Affine, transform: Affine) -> Vec<Affine> {
-    let scale = Affine::scale(ent.f64(41, 1.0), ent.f64(42, 1.0));
-    let rotate = Affine::rotation(ent.f64(50, 0.0));
-    let place = Affine::translation(ent.f64(10, 0.0), ent.f64(20, 0.0));
-
-    let columns = ent.int(70, 1).clamp(1, MAX_ARRAY_COUNT);
-    let rows = ent.int(71, 1).clamp(1, MAX_ARRAY_COUNT);
-    if columns == 1 && rows == 1 {
-        return vec![base.then(scale).then(rotate).then(place).then(transform)];
-    }
-
-    let column_spacing = ent.f64(44, 0.0);
-    let row_spacing = ent.f64(45, 0.0);
+    let (columns, rows) = array_dims(ent);
     let mut out = Vec::with_capacity((columns * rows) as usize);
     for row in 0..rows {
         for column in 0..columns {
-            let offset = Affine::translation(
-                column as f64 * column_spacing,
-                row as f64 * row_spacing,
-            );
-            out.push(base.then(scale).then(offset).then(rotate).then(place).then(transform));
+            out.push(insert_cell(ent, base, column, row).then(transform));
         }
     }
     out
@@ -491,6 +547,28 @@ mod tests {
         assert_eq!(report.skipped.get("3DSOLID"), Some(&1));
     }
 
+    #[test]
+    fn off_window_entities_and_blocks_are_not_expanded() {
+        let doc = Document::parse(SRC).unwrap();
+        // Only the root LINE reaches into this corner; the INSERT (50..70)
+        // does not, so its block must never be walked.
+        let (scene, report) = build(&doc, &request(40.0, 40.0));
+        assert_eq!(report.expanded, 1, "only the LINE is emitted");
+        assert_eq!(scene.items.len(), 1);
+    }
+
+    #[test]
+    fn solid_hatch_is_filled_even_odd_and_sent_behind_the_linework() {
+        let src = b"  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  8\n0\n 10\n0.0\n 20\n0.0\n 11\n50.0\n 21\n50.0\n  0\nHATCH\n  8\n0\n 10\n0.0\n 20\n0.0\n 30\n0.0\n  2\nSOLID\n 70\n1\n 71\n0\n 91\n1\n 92\n3\n 72\n0\n 73\n1\n 93\n4\n 10\n0.0\n 20\n0.0\n 10\n40.0\n 20\n0.0\n 10\n40.0\n 20\n40.0\n 10\n0.0\n 20\n40.0\n 97\n0\n 75\n0\n 76\n1\n 98\n0\n  0\nENDSEC\n  0\nEOF\n";
+        let doc = Document::parse(src).unwrap();
+        let (scene, report) = build(&doc, &request(100.0, 100.0));
+        assert!(report.skipped.get("HATCH").is_none(), "{:?}", report.skipped);
+        assert!(
+            matches!(scene.items.first(), Some(PlotItem::Fill { even_odd: true, .. })),
+            "the hatch is declared after the LINE but must be painted first"
+        );
+        assert!(scene.items.iter().any(|i| matches!(i, PlotItem::Path { .. })));
+    }
     /// I1: a DIMENSION's linework lives in an anonymous block named in
     /// group 2. Without expanding it, every dimension line, extension line
     /// and arrowhead in the drawing is missing from the PDF — 74 of them in
